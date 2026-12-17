@@ -60,13 +60,23 @@
     .back { display: inline-block; margin-bottom: 1.5rem; font-size: 0.9rem; color: var(--muted); }
     .meta { color: var(--muted); font-size: 0.9rem; }
 
+    .years {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+    .years section + section { margin-top: 1.5rem; }
+    .years h2 {
+      font-size: 0.63rem;
+      font-weight: normal;
+      color: var(--muted);
+      margin: 0 0 0.75rem;
+    }
+
     /* Justified gallery: the script groups photos into rows and sizes each
        row so it spans the full width with every photo the same height.
        The same --gap separates photos horizontally and vertically. */
     .gallery {
-      max-width: 1200px;
-      margin: 0 auto;
-      padding: 0 20px;
       display: flex;
       flex-direction: column;
       gap: var(--gap);
@@ -102,11 +112,14 @@
   </header>
 
   <!--
-    This gallery builds itself from the images in the "photos" folder.
+    This gallery builds itself from the images in the year folders inside "photos",
+    e.g. photos/2026/, photos/2025/. Newest year first; a new year folder shows up on its own.
+    photos/earlier.../ comes after the years, headed "earlier...".
+    Photos left loose in photos/ (not in a folder) appear at the bottom with no heading.
     Supported: .jpg .jpeg .png .gif .webp .avif  (iPhone .HEIC won't display; export as JPEG)
-    Order: random, reshuffled on every page load.
+    Order within each year: random, reshuffled on every page load.
   -->
-  <main class="gallery" id="gallery">
+  <main class="years" id="years">
     <p class="meta">Loading…</p>
   </main>
   <noscript><p class="meta" style="text-align:center">Turn on JavaScript to see the photos.</p></noscript>
@@ -114,28 +127,23 @@
   <footer>© 2026 Guy Shoji</footer>
 
   <script>
-    // Lists the images in the repo's photos/ folder via the GitHub API.
+    // Lists every image under photos/ in one GitHub API call, grouped by year folder.
     const REPO = "guyshoji/personal-site";
+    const BRANCH = "main";
     const FOLDER = "photos";
     const IMAGE = /\.(jpe?g|png|gif|webp|avif)$/i;
+    const EARLIER = "earlier...";  // folder for photos older than the year folders
 
-    const gallery = document.getElementById("gallery");
-    let tiles = [];  // { el, ratio }; ratio is width / height, guessed until the photo loads
+    const container = document.getElementById("years");
+    let galleries = [];  // { el, tiles: [{ el, ratio }] }; ratio is width / height, guessed until the photo loads
 
-    // Packs photos into rows at roughly --row-h tall, then scales each row
-    // so it exactly fills the width. The last row stays at --row-h.
-    function layout() {
-      if (!tiles.length) return;
-      const css = getComputedStyle(document.documentElement);
-      const gap = parseFloat(css.getPropertyValue("--gap"));
-      const target = parseFloat(css.getPropertyValue("--row-h"));
-      const style = getComputedStyle(gallery);
-      const width = gallery.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    // Packs a gallery's photos into rows at roughly --row-h tall, then scales each
+    // row so it exactly fills the width. The last row stays at --row-h.
+    function layoutGallery(g, width, gap, target) {
       const heightFor = row => (width - gap * (row.length - 1)) / row.reduce((s, t) => s + t.ratio, 0);
-
       const rows = [];
       let row = [];
-      for (const t of tiles) {
+      for (const t of g.tiles) {
         row.push(t);
         if (heightFor(row) <= target) {
           // Row is full. Drop the last photo to the next row if that fits closer to the target height.
@@ -161,7 +169,16 @@
         }
         frag.appendChild(div);
       }
-      gallery.replaceChildren(frag);
+      g.el.replaceChildren(frag);
+    }
+
+    function layout() {
+      if (!galleries.length) return;
+      const css = getComputedStyle(document.documentElement);
+      const gap = parseFloat(css.getPropertyValue("--gap"));
+      const target = parseFloat(css.getPropertyValue("--row-h"));
+      const width = galleries[0].el.clientWidth;
+      for (const g of galleries) layoutGallery(g, width, gap, target);
     }
 
     let pending = 0;
@@ -171,55 +188,91 @@
     }
     window.addEventListener("resize", relayout);
 
-    function render(files) {
-      const photos = files.filter(f => f.type === "file" && IMAGE.test(f.name));
-      // Shuffle so the order is different on every visit.
-      for (let i = photos.length - 1; i > 0; i--) {
+    function shuffle(list) {
+      for (let i = list.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
-        [photos[i], photos[j]] = [photos[j], photos[i]];
+        [list[i], list[j]] = [list[j], list[i]];
       }
-      if (!photos.length) {
-        gallery.innerHTML = '<p class="meta">Nothing here yet.</p>';
+      return list;
+    }
+
+    function makeTile(path) {
+      const name = path.split("/").pop();
+      const src = path.split("/").map(encodeURIComponent).join("/");
+      const a = document.createElement("a");
+      a.href = src;
+      a.target = "_blank";
+      const img = document.createElement("img");
+      img.src = src;
+      img.alt = "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      a.appendChild(img);
+      // shrink-photos.ps1 names files like IMG_1466_1600x1200.jpg, which gives the
+      // shape up front. Other photos start as 3:2 and adjust once they load.
+      const size = name.match(/_(\d+)x(\d+)\.\w+$/);
+      const tile = { el: a, ratio: size ? size[1] / size[2] : 1.5 };
+      img.addEventListener("load", () => {
+        tile.ratio = img.naturalWidth / img.naturalHeight;
+        relayout();
+      });
+      return tile;
+    }
+
+    // paths: every file path in the repo, e.g. "photos/2025/IMG_4110 Large.jpeg"
+    function render(paths) {
+      const groups = new Map();  // "2026" → [paths]; "" → loose photos
+      for (const path of paths) {
+        const parts = path.split("/");
+        if (parts[0] !== FOLDER || !IMAGE.test(path)) continue;
+        let key;
+        if (parts.length === 2) key = "";
+        else if (parts.length === 3 && (/^\d{4}$/.test(parts[1]) || parts[1] === EARLIER)) key = parts[1];
+        else continue;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(path);
+      }
+      if (!groups.size) {
+        container.innerHTML = '<p class="meta">Nothing here yet.</p>';
         return;
       }
-      tiles = photos.map(f => {
-        const src = FOLDER + "/" + encodeURIComponent(f.name);
-        const a = document.createElement("a");
-        a.href = src;
-        a.target = "_blank";
-        const img = document.createElement("img");
-        img.src = src;
-        img.alt = "";
-        img.loading = "lazy";
-        img.decoding = "async";
-        a.appendChild(img);
-        // shrink-photos.ps1 names files like IMG_1466_1600x1200.jpg, which gives the
-        // shape up front. Other photos start as 3:2 and adjust once they load.
-        const size = f.name.match(/_(\d+)x(\d+)\.\w+$/);
-        const tile = { el: a, ratio: size ? size[1] / size[2] : 1.5 };
-        img.addEventListener("load", () => {
-          tile.ratio = img.naturalWidth / img.naturalHeight;
-          relayout();
-        });
-        return tile;
+
+      const keys = [...groups.keys()].filter(k => /^\d{4}$/.test(k)).sort((a, b) => b - a);
+      if (groups.has(EARLIER)) keys.push(EARLIER);
+      if (groups.has("")) keys.push("");
+
+      container.replaceChildren();
+      galleries = keys.map(key => {
+        const section = document.createElement("section");
+        if (key) {
+          const h2 = document.createElement("h2");
+          h2.textContent = key;
+          section.appendChild(h2);
+        }
+        const el = document.createElement("div");
+        el.className = "gallery";
+        section.appendChild(el);
+        container.appendChild(section);
+        return { el, tiles: shuffle(groups.get(key)).map(makeTile) };
       });
       layout();
     }
 
     (async () => {
-      const key = "photo-list";
+      const key = "photo-paths";
       try {
         const cached = sessionStorage.getItem(key);
         if (cached) return render(JSON.parse(cached));
       } catch (e) {}
       try {
-        const res = await fetch(`https://api.github.com/repos/${REPO}/contents/${FOLDER}`);
-        const files = res.status === 404 ? [] : await res.json();
-        if (!Array.isArray(files)) throw new Error("Unexpected response");
-        try { sessionStorage.setItem(key, JSON.stringify(files)); } catch (e) {}
-        render(files);
+        const res = await fetch(`https://api.github.com/repos/${REPO}/git/trees/${BRANCH}?recursive=1`);
+        const data = await res.json();
+        if (!Array.isArray(data.tree)) throw new Error("Unexpected response");
+        const paths = data.tree.filter(item => item.type === "blob").map(item => item.path);
+        try { sessionStorage.setItem(key, JSON.stringify(paths)); } catch (e) {}
+        render(paths);
       } catch (e) {
-        document.getElementById("gallery").innerHTML =
+        container.innerHTML =
           '<p class="meta">Couldn’t load the photos right now. Please refresh in a minute.</p>';
       }
     })();
